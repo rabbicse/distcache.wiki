@@ -1,0 +1,402 @@
+# Guide 2 — The web console
+
+DistCache starts a web console next to the Redis port. It is a set of pages
+served by the server itself (htmx and the pages are embedded in the binary,
+nothing to install) for looking at a running server: live numbers, a browser for
+keys and their values, an operation explorer, a command box and a Pub/Sub viewer. Every command it
+runs goes through the same code path as a command from any client.
+
+It is on by default, on port **7380**, and by default it listens on
+`127.0.0.1` only. Start the server and open `http://127.0.0.1:7380`:
+
+```sh
+distcache-server --port 6379
+# INFO web console at http://127.0.0.1:7380
+```
+
+## 1. Ports and turning it off
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `web-port` | `7380` | The console's port. `0` turns the console off. |
+| `web-bind` | `127.0.0.1` | The address it listens on. |
+
+`web-port` and `port` must differ.
+
+- If you set both explicitly to the same number, the server refuses to start
+  and says why.
+- If you only move the Redis port onto 7380 (`--port 7380`), the server starts,
+  logs a warning and runs without the console. Pick another `web-port` to get
+  it back.
+
+Both settings are fixed at startup; `CONFIG SET` cannot change them.
+
+Two servers on one machine would both want 7380. Give the second a different
+port, or switch its console off:
+
+```sh
+distcache-server --port 6380 --web-port 0
+```
+
+If the console cannot start (port in use, a bad certificate), the server logs
+`web console disabled: <reason>` and keeps serving Redis clients.
+
+## 2. Who can open it
+
+| `requirepass` | Browser on the same machine | Browser elsewhere |
+|---|---|---|
+| set | login page, then the console | login page, then the console |
+| not set | the console, no login | refused with a 403 page that explains how to set a password |
+
+A request counts as coming from the same machine when all of these hold:
+
+- the TCP peer is a loopback address,
+- it carries no `Forwarded` or `X-Forwarded-For` header, and
+- its `Host` header is `localhost`, a loopback IP, or a name listed in
+  `web-tls-hosts` (this stops a web page on another domain from rebinding its
+  name to 127.0.0.1 and acting as a local browser).
+
+There is no switch that serves the console to other machines without a
+password. `protected-mode no` does not open it either, which matters for the
+Docker image, where protected mode is off.
+
+Requests that another site makes your browser send are refused, with or
+without a password. When a page on another site, or on another port of this
+machine, links to the console, loads one of its addresses as an image or
+script, or posts a form to it, the browser marks the request with
+`Sec-Fetch-Site: cross-site` or `same-site`. The console never creates a
+session or runs a command for such a request. Following such a link shows a
+short page with a link that opens the console; anything else gets an empty
+403. Addresses you type, bookmarks and the console's own pages are not
+affected. An address that does not exist (404) does not create a session
+either. At most 1,024 browser sessions are kept; when the limit is reached,
+sessions that were used for a single request go first, so a burst of new
+sessions cannot push out one that is in use.
+
+Setting a password with `CONFIG SET requirepass` takes effect at once: sessions
+that were opened without a password end, and the next request shows the login
+page. Login uses the `default` user and the `requirepass` password. Failed
+logins are throttled: five failures from one address (one `/64` for IPv6) in
+five minutes lock that address out for five minutes. Sessions end after 30
+minutes idle (`web-session-timeout`) or 12 hours in total.
+
+If you bind to a non-loopback address without a password, the console starts and
+logs a warning; remote browsers get the 403 page until you set one.
+
+> **Set `requirepass` whenever anything forwards traffic to the console.** An
+> `ssh -L` tunnel, a local nginx or any other process on the same machine
+> connects from loopback. If it does not add `X-Forwarded-For` (and is not
+> listed in `web-trusted-proxy`), its remote users look like local ones and
+> get in without a password.
+
+## 3. TLS
+
+`web-tls` takes three values.
+
+| Mode | Behaviour |
+|---|---|
+| `auto` (default) | Plain HTTP on a loopback bind, HTTPS on any other bind. |
+| `on` | Always HTTPS. |
+| `off` | Always plain HTTP. On a non-loopback bind this is refused unless `web-trusted-proxy` or `web-insecure yes` is set. |
+
+HTTPS uses a self-signed certificate that DistCache creates, by default. It is
+stored as `web-cert.pem` and `web-key.pem` in `dir`, covers `localhost`, the bind
+address, the machine's hostname and everything in `web-tls-hosts`, and is
+renewed 30 days before it expires or when the names change. Its fingerprint is
+logged at start-up so you can compare it with what the browser shows. The
+browser warns about a self-signed certificate; that is expected.
+
+```sh
+# Reachable from other machines, HTTPS with the generated certificate:
+distcache-server --requirepass "$PASS" --web-bind 0.0.0.0 --web-tls-hosts cache.example.com
+
+# Your own certificate:
+distcache-server --requirepass "$PASS" --web-bind 0.0.0.0 \
+  --web-tls-cert /etc/ssl/cache.crt --web-tls-key /etc/ssl/cache.key
+
+# HTTPS even on loopback:
+distcache-server --web-tls on
+
+# Plain HTTP on a trusted network, knowingly:
+distcache-server --requirepass "$PASS" --web-bind 0.0.0.0 --web-tls off --web-insecure yes
+```
+
+`web-tls-cert` and `web-tls-key` go together. With `web-insecure`, pages show a
+red "insecure connection" banner and the server repeats a warning every ten
+minutes. Cookies carry the `__Host-` prefix over HTTPS.
+
+## 4. Behind a reverse proxy
+
+Terminate TLS at the proxy, let the console listen on loopback with plain HTTP
+and tell it which address the proxy connects from:
+
+```sh
+distcache-server --requirepass "$PASS" --web-trusted-proxy 127.0.0.1
+```
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name cache.example.com;
+    # ssl_certificate ... ;
+
+    location / {
+        proxy_pass http://127.0.0.1:7380;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # the dashboard and Pub/Sub page stream server-sent events
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+    }
+}
+```
+
+`web-trusted-proxy` takes IPs or CIDRs. For a request from a trusted peer the
+console reads the client address and scheme from `X-Forwarded-For` and
+`X-Forwarded-Proto` (for login throttling, and to know the browser is on
+HTTPS). Details worth knowing:
+
+- Use a password. Behind a proxy, "same machine" is hard to judge and the
+  rules below are strict on purpose.
+- Without a password, a proxied request counts as local only if an
+  `X-Forwarded-For` hop (the first one that is not itself a trusted proxy)
+  is a loopback address, and the `Forwarded` header is absent. Any
+  `Forwarded` header from a trusted peer makes the request remote.
+- With a loopback proxy, an `X-Forwarded-For` of `127.0.0.1` is treated as
+  another trusted hop, so the request counts as remote. `::1` is accepted as
+  loopback.
+- Without a password, the proxy's host name (`cache.example.com` above) must
+  also be in `web-tls-hosts`, or the `Host` check refuses it.
+
+## 5. Docker
+
+The container's console listens on loopback inside the container, which the host
+cannot reach. To use it, bind to all container addresses, set a password and
+publish the port on the host's loopback only:
+
+```sh
+docker run -d --name distcache \
+  -p 127.0.0.1:6379:6379 -p 127.0.0.1:7380:7380 -v distcache-data:/data \
+  distcache:dev --dir /data --appendonly yes \
+  --web-bind 0.0.0.0 --requirepass "$PASS"
+```
+
+With `--web-bind 0.0.0.0` and `web-tls auto`, the container serves HTTPS with a
+generated certificate, saved in `/data`. See the
+[deployment guide](Deployment) for Compose and Kubernetes.
+
+## 6. A tour of the pages
+
+The top bar links Dashboard, Keys, Keyspace, Explore, Console and Pub/Sub. A Logout
+button is shown when a password is set; without one there is no login to end.
+
+The console page and the other pages use two separate connections to the
+server for each browser session. A `MULTI` left open, a `WATCH` or a
+blocking command in the console does not affect the key browser, the
+keyspace charts, the dashboard's memory control or the Pub/Sub page, and
+their commands never end up in your transaction. Both connections use the
+database you picked last: a `SELECT` in the console moves the other pages
+to that database too. A `SELECT` queued inside `MULTI` has not run, so it
+changes nothing until `EXEC` runs it.
+
+### Dashboard (`/`)
+
+![Dashboard with live tiles, sparklines and the shard heat map](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/dashboard.png)
+
+Live tiles pushed by server-sent events: operations per second, memory
+(against `maxmemory` when set), clients, hit rate, evictions, expired keys,
+key count and the server's role, with five-minute sparklines for operations,
+memory and clients, plus a heat map of shard activity. A latency tile (p50
+and p99) appears only when `INFO latencystats` reports latency percentiles;
+DistCache does not report them yet, so it is normally hidden.
+
+### Keys (`/keys`)
+
+A key browser. It scans the keyspace page by page with a "load more" button,
+filters by name pattern and by type, and shows type, TTL and memory use per
+row. One page is one `SCAN` call. DistCache's `SCAN` treats the `COUNT` hint
+(200 here) as a minimum and returns whole shards, so on a big database one
+page can hold thousands of keys. Selecting a key opens a viewer for its type:
+
+- **string:** as text, JSON or hex (values over 64 KiB are cut off);
+- **list:** elements by index, with a strip showing where the page sits in the list;
+- **hash:** fields and values, with a bar per row for value length;
+- **set:** members, with the count and a random sample;
+- **sorted set:** a table and a bar chart of the page, longest bar for the
+  highest score;
+- **stream:** a timeline of entry times, the entries, and consumer groups
+  with their pending counts;
+- **geo and HyperLogLog:** a map of the points, and a card with the
+  estimated cardinality.
+
+![Sorted set viewer: bars for each member's score and a table](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/zset.png)
+
+![Stream viewer: timeline of entry times and the entries](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/stream.png)
+
+![Geo key viewer: members by score and a map of the points](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/geo.png)
+
+Collections show 100 elements per page. A collection of more than 10,000
+elements shows a sample of 100 elements instead of paging. Binary values are
+shown as hex. Key names in the page address are base64url, so any byte string
+is a valid link.
+
+Geo detection is a guess: a geo key is just a sorted set. A sorted set
+whose scores look like geohashes can show a Map tab that makes no sense, and
+sets that use microsecond timestamps as scores are a known false positive.
+The table view is always there.
+
+### Keyspace (`/keyspace`)
+
+![Keyspace overview: keys and memory by type, prefixes and expiry](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/keyspace.png)
+
+Charts of a sample of keys, not of every key: how many of each type, how much
+memory each type uses, and when keys expire. Use it to see what is in a data set
+you do not know. Sampling keeps it cheap on a big database.
+
+The database selector switches every page to another database. The console
+follows too, unless a transaction is open in it or a command is still
+running there; then it stays on its database and the page says so (run
+`SELECT` in the console to follow).
+
+### Explore (`/explore`)
+
+![Explore: ZINCRBY on a sorted set, with the key before and after the run](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/explore.png)
+
+A catalogue of the commands, grouped by family, with a filter box. Pick one
+to see what it does. The catalogue covers every command the server lists in
+`COMMAND LIST`. Each command's
+panel has a summary, a syntax line and one to three examples, and each
+panel has an address of its own (`/explore/op?name=ZINCRBY`) you can link
+to. There are two kinds of entry.
+
+**Demos** cover commands that work on data: strings, bitmaps, hashes, lists,
+sets, sorted sets, streams, geo, HyperLogLog, generic key commands,
+transactions and scripts that use keys. A demo shows its setup commands,
+then the steps. The last step is a text box you can edit, so you can try
+other arguments. Run builds the example's small sample data, shows the
+affected keys before, runs the steps, and shows the keys after, with the
+change marked: a one-line summary (for example `bob: 250 → 350, rank 2 →
+1`), the added, removed and changed elements, and the reply next to it. A
+demo that deliberately changes nothing (such as `ZADD NX` on an existing
+member) says so.
+
+You can change the arguments of the last step, not the command: replacing
+it with another command is refused. A blocking command needs a timeout
+above 0 and at most one second. A step that calls a script (`EVAL`,
+`EVALSHA`, `FCALL` and their read-only forms) is locked: its box is read
+only, because the explorer cannot tell which keys a script touches. Edit
+scripts in the Console instead. Some steps run on a second, temporary
+connection, which is how a `WATCH` demo shows another client writing the
+key; the page marks them "(second client)".
+
+**Reference cards** cover server, connection, cluster, pub/sub and admin
+commands, where before and after means little: a summary, the syntax and
+examples. Read-only examples (`INFO`, `TIME`, `PING`, `CONFIG GET`,
+`CLIENT LIST`, `SLOWLOG GET`, `MEMORY STATS`, `PUBSUB CHANNELS` and the
+like, plus `PUBLISH` and `SPUBLISH`) have a Run button that shows the reply in place.
+Commands that change server state (`FLUSHALL`, `CONFIG SET`, `SAVE`,
+`SHUTDOWN`, `REPLICAOF`, `ACL` changes and so on) are never run here: each
+example line has an Open in Console link that puts it in the Console's
+command box, typed but not run. The subscribe commands point to the Pub/Sub
+page.
+
+**Where the keys live.** A demo only works on keys named
+`ex:<tag>:<name>`, where `<tag>` is four random hex characters chosen for
+your browser session, so two people exploring the same server do not meet.
+Before a run, the explorer asks the server which keys the step touches
+(`COMMAND GETKEYS`); if any is outside your namespace the run is refused
+and nothing executes. Commands with no keys are allowed. Commands that read
+the keyspace without naming a key (`KEYS`, `SCAN`, `RANDOMKEY`) have no key
+for that check to test, so an edited step can list other key names, as the
+Console can. Their demos match only `ex:<tag>:*`. `SORT` is stricter: its
+`BY` and `GET` patterns read other keys, so each must start with your
+`ex:<tag>:` prefix (or be `#` for `GET`, or a `BY` pattern with no `*`,
+which reads nothing). The guard is about never changing or reading the
+values of data that is not the explorer's.
+
+**Clean-up.** After each run every explorer key your session has used gets
+a 15-minute expiry (`PEXPIRE`), set after the after-view is taken so TTL
+demos such as `PERSIST` and `EXPIRE` show their real effect. The Reset
+explorer keys button deletes all of them at once. When your browser session
+ends (logout, timeout or eviction), the explorer deletes its keys on a
+best-effort basis, and a run that was already under way when the session
+ended is refused. The session remembers the keys it touched, so none of this
+scans the keyspace.
+
+**Things a demo leaves behind.** Reset does not undo everything. The
+`FCALL` and `FCALL_RO` demos load the function library
+`distcache_explorer` (functions `ex_bump` and `ex_peek`) the first time and
+leave it loaded; later runs reuse it. The explorer never replaces a library:
+if a library with that name holds other code, the run is refused until you
+delete it in the Console. The `EVALSHA` and `EVALSHA_RO` demos add their
+script to the script cache (`SCRIPT LOAD`), and `PUBLISH` and `SPUBLISH`
+examples send on the channel `explorer:demo`.
+
+**Audit log.** Each explorer run is logged like a Console command, as a
+`web explore` line with the user, client address, operation, example number
+and whether the last step was edited. Arguments are never logged.
+
+**Writes are real writes.** Demos run through the normal command path on
+your session's selected database, so they reach the append-only file, the
+replication stream and replicas, and show up in `INFO` and keyspace
+notifications like any other write. On a read-only replica demos are
+refused with a message ("This server is a read-only replica; the explorer
+cannot change data here."); reference cards still work. The sample keys
+are tiny and the snapshot of a key is capped at 200 elements and 64 KiB.
+
+### Console (`/console`)
+
+![Console with the command box and sample commands for each type](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/console.png)
+
+A command box. Type a command with the same quoting as `distcache-cli` and see
+the reply formatted by type. The last 100 commands are kept per browser
+session and reachable with the arrow keys. The page lists example commands
+for each type.
+
+A few commands are refused. `SUBSCRIBE`, `PSUBSCRIBE` and `SSUBSCRIBE` get a
+pointer to the Pub/Sub page; commands that would take over the console's
+connection, such as `MONITOR`, `RESET` or `HELLO`, are refused outright; and
+blocking commands are refused when their timeout is zero (wait forever) or
+over 30 seconds, because the console waits for the reply. A shorter wait
+holds up only the console, not the other pages.
+
+### Pub/Sub (`/pubsub`)
+
+![Pub/Sub page with a live message log and message rate chart](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/pubsub.png)
+
+Subscribe to channels or patterns and watch messages arrive live, and publish
+a message. The Active channels box lists channels with subscribers and
+refreshes every five seconds; that refresh does not count as activity, so an
+idle Pub/Sub tab does not keep your session alive. Notes:
+
+- If more than 8 MiB of messages back up unread, the page's stream is dropped
+  and the page shows "Stopped: messages arrived faster than this page could
+  show them. Subscribe again to resume." A single message larger than 8 MiB
+  can therefore not be shown. This is stricter than Redis's
+  `client-output-buffer-limit` for pub/sub clients.
+- When the stream starts, the page subscribes to the channels first and to
+  the patterns second. A message published while that is still in progress
+  can be missed; messages published after the page shows the live log
+  arrive.
+
+## 7. Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `web-port` | `7380` | Console port; `0` turns it off |
+| `web-bind` | `127.0.0.1` | Listen address |
+| `web-tls` | `auto` | `auto`, `on` or `off` |
+| `web-tls-cert`, `web-tls-key` | unset | Your certificate and key (set both) |
+| `web-tls-hosts` | unset | Extra names for the generated certificate and the `Host` check |
+| `web-trusted-proxy` | unset | Proxy IPs or CIDRs whose forwarding headers are trusted |
+| `web-insecure` | `no` | Allow plain HTTP on a non-loopback bind |
+| `web-session-timeout` | `30m` | Idle session lifetime (at least `1m`) |
+
+All are read at start-up. `deploy/distcache.conf` shows `web-port` and `web-bind`.
+
+---
+<sub>This page mirrors [`docs/guides/02-web-console.md`](https://github.com/rabbicse/distcache/blob/master/docs/guides/02-web-console.md) in the repository.</sub>

@@ -1,0 +1,1 @@
+DistCache is Apache 2.0 licensed. Source, issues and releases: [github.com/rabbicse/distcache](https://github.com/rabbicse/distcache). The pages here mirror `docs/` in the repository; the repository copy wins if they differ.
