@@ -97,6 +97,9 @@ docker run --rm -p 127.0.0.1:6379:6379 -v distcache-data:/data distcache:dev
 
 Client examples in Go, Java, Python and Node are in [examples/](Client-Examples).
 
+The [Quick Start on the wiki](https://github.com/rabbicse/distcache/wiki/Quick-Start) goes step by step, with Compose, config files and
+settings for production. The [wiki](https://github.com/rabbicse/distcache/wiki) has all the documentation in one place.
+
 ### distcache-cli
 
 `make build` also writes `bin/distcache-cli`, a client that takes the same
@@ -130,6 +133,8 @@ from the Redis port. Open <http://localhost:7380> on the same machine.
 The [web console guide](Web-Console) has these and the
 other pages (stream, geo map, operation explorer, command console,
 pub/sub).
+
+Keys can be edited from the key pages: each change shows its exact commands and runs only after you confirm.
 
 - Without `requirepass`, the console answers only browsers on the same
   machine. With a password, everyone logs in with it.
