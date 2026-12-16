@@ -3,6 +3,41 @@
 This document describes how DistCache works today, from the TCP socket to the
 disk and the replicas. The diagrams are written in Mermaid, so GitHub renders them inline.
 
+## In short
+
+Each connection has its own goroutine. A command is parsed, checked as Redis
+would check it (arity, auth, `MULTI` queueing, OOM, read-only replica), then
+takes read or write locks on only the shards its keys live on, in ascending
+order so two commands cannot deadlock. Commands on other shards run at the
+same time on other cores, and reads run in parallel even on the same shard.
+Writes to one hot key still take turns, and `MULTI`/`EXEC` and Lua scripts
+hold their locks until they finish, so they stay atomic. Every write then goes
+into one ordered stream that feeds the append-only file, the replication
+backlog and the replicas.
+
+```mermaid
+flowchart LR
+    C1[Client] --> G1[goroutine]
+    C2[Client] --> G2[goroutine]
+    C3[Client] --> G3[goroutine]
+    G1 --> D[Parse and check<br/>arity, auth, MULTI, OOM]
+    G2 --> D
+    G3 --> D
+    D --> L{Lock only the<br/>shards of the keys}
+    L --> S0[(shard 0)]
+    L --> S1[(shard 1)]
+    L --> SN[(... shard 255)]
+    S0 & S1 & SN --> P[Ordered write stream]
+    P --> AOF[Append-only file]
+    P --> R[Replication backlog<br/>and replicas]
+```
+
+`BGSAVE` takes a copy-on-write snapshot while writers continue, without
+`fork`. With `net-mode epoll` (Linux; the default is `goroutine`), event
+loops serve TCP clients instead and hand a client to its own goroutine before
+anything that could wait. The sections below go through each part; C4,
+sequence and data-flow diagrams are in [diagrams](Diagrams).
+
 ## 1. The big picture
 
 ```mermaid
@@ -20,8 +55,8 @@ flowchart LR
         D --> PS[Pub/Sub hub]
         D --> P[Propagator<br/>single ordered RESP stream]
         P --> AOF[(appendonly.aof)]
-        P --> BL[Replication backlog]
-        BL --> R1[replica sender]
+        P --> BL[Shared replication stream]
+        BL --> R1[replica writer<br/>cursor]
         KS --> SNAP[(dump.dcs snapshot)]
         CRON[server cron<br/>active expiry, eviction, stats] --> KS
     end
@@ -54,7 +89,7 @@ flowchart TD
     H --> I[run the handler]
     I --> J{changed data?}
     J -- no --> M
-    J -- yes --> K[propagate the effect, still holding the locks:<br/>AOF buffer + replication backlog]
+    J -- yes --> K[propagate the effect, still holding the locks:<br/>AOF buffer + shared replication stream]
     K --> K2[invalidate WATCHes, wake blocked clients,<br/>publish keyspace notifications]
     K2 --> M[unlock]
     M --> N[buffer the reply; flush when the pipeline is drained]
@@ -65,6 +100,15 @@ The same path serves commands replayed from the AOF at startup, commands
 arriving from a primary, and commands sent by the web console through an
 in-process session. Those internal clients are already authenticated, and the
 first two also skip the state checks.
+
+With `net-mode epoll` (Linux) the read and flush steps above run on one of
+a few event loops instead of a goroutine per connection: each loop waits on
+an epoll descriptor, reads the sockets that are ready, runs every complete
+request through the same per-request step (`serveCommand`) and writes the
+replies. A client leaves its loop for a goroutine of its own, for good,
+before a request that could wait (blocking commands, `WAIT`, Pub/Sub,
+`MONITOR`, scripts, pauses, replication), on input the non-blocking parser
+leaves to the full one, and when its socket cannot take its replies.
 
 ### One write in detail
 
@@ -140,17 +184,25 @@ flowchart LR
     H[write handler] --> P[propagator.propagate<br/>SELECT + command, or MULTI ... EXEC]
     P --> M{appendfsync}
     M -- always --> S1[write + fsync<br/>before the reply]
-    M -- everysec --> S2[append to buffer → writer goroutine<br/>group-writes within ~1 ms, fsyncs every 1 s]
-    M -- no --> S3[buffer → write, the OS decides when to fsync]
-    P --> BL[backlog → replicas]
+    M -- everysec --> S2[append to buffer; written before the reply,<br/>one write per batch; fsync every 1 s]
+    M -- no --> S3[append to buffer; written before the reply,<br/>the OS decides when to fsync]
+    P --> BL[shared stream → replica writers]
     P --> RW[rewrite buffer while<br/>BGREWRITEAOF runs]
 ```
 
 | Mechanism | File | When it is used |
 |---|---|---|
-| Snapshot (`DCSNAP` binary, not RDB) | `dump.dcs` | `SAVE`, `BGSAVE`, the AOF rewrite preamble, replica full sync, `DUMP`/`RESTORE` |
+| Snapshot (`DCSNAP` binary, not RDB) | `dump.dcs` | `SAVE`, `BGSAVE`, the AOF rewrite preamble, replica full sync (all optionally compressed, `rdbcompression`), `DUMP`/`RESTORE` |
 | Append-only file | `appendonly.aof` | Every write, if `appendonly yes` |
-| Startup | — | Load the AOF if it is enabled, otherwise the snapshot |
+| Startup | — | Load the AOF if it is enabled, otherwise the snapshot. With the AOF enabled but no AOF file, load the snapshot and write the AOF from it (a rewrite with a snapshot preamble) before serving clients; Redis 8.4 starts empty in that case |
+
+Under every `appendfsync` policy a reply is sent only after the AOF bytes of
+the writes it acknowledges were handed to the kernel with `write(2)`, as in
+Redis, so killing the process never loses an acknowledged write. Under
+`everysec` and `no` the bytes wait in a buffer; the first client about to
+send a reply writes the whole buffer, so clients replying at the same time
+share one `write(2)`, and no shard lock is held while it waits. `always`
+also fsyncs before the reply.
 
 On startup a cut or half-written tail of the AOF (the usual result of a
 crash) is truncated at the end of the last complete command or
@@ -186,8 +238,8 @@ sequenceDiagram
     participant M as Master
     Rp->>M: PING, REPLCONF listening-port / capa
     Rp->>M: PSYNC <replid> <offset>
-    alt offset still in the backlog
-        M-->>Rp: +CONTINUE → stream from the backlog
+    alt offset still in the stream's retained window
+        M-->>Rp: +CONTINUE → the replica's cursor starts at that offset
     else unknown replid or offset too old
         M-->>Rp: +FULLRESYNC <replid> <offset>
         M-->>Rp: DCSNAP snapshot payload
@@ -206,6 +258,14 @@ becomes `SREM`, `XCLAIM` and `XAUTOCLAIM` become one forced `XCLAIM` per
 entry with its delivery time and count, and a script becomes the commands it
 ran. A replica with `appendonly yes` rewrites its own AOF from the snapshot
 after a full sync.
+
+A replica reads and parses the stream on one goroutine and applies it on
+another, in batches of about 256 KiB, publishing its offset once per
+batch. With `replica-apply-workers` above 1, writes whose keys are all in one
+shard go to the worker that owns that shard, and every other command waits
+for the workers to finish and runs alone; a batch is published only when the
+workers are idle. Order is then kept per key and at batch boundaries, not
+across keys within a batch.
 
 Known gaps: the snapshot does not store the replication ID and offset, so a
 restarted replica always does a full resync (B27), and there is no automatic
@@ -267,19 +327,12 @@ and
 
 ## 10. Where this is heading
 
-| # | Sub-project | Status |
-|---|---|---|
-| 1 | Test harness, baseline benchmarks, README | done |
-| 2 | Single-node throughput: no global propagator lock, sharded counters, pooling, lock-free reads, faster sorted set | planned, next |
-| 3 | Redis Cluster–compatible cluster mode (16384 slots, MOVED/ASK, its own cluster bus) | planned |
-| 4 | Hardening | partly done: protected mode, protected configs, the `DEBUG` gate. Planned: ACL users, TLS, automatic AOF rewrite, `FAILOVER` |
-| 5 | Client examples (Go, Java, Python, Node) and a WebSocket gateway for browsers | examples written; gateway planned |
-| 6 | Numbered technical guides | Guides 1 (manual testing), 2 (web console), 3 (deployment) and 4 (CLI) written |
-| 7 | Built-in web console (htmx, embedded in the binary) | Started by the server on port 7380; dashboard, key browser, keyspace, operation explorer, command console and pub/sub done |
+The seven sub-projects and their status are on the
+[roadmap](Roadmap).
 
 Today every write passes through one propagator mutex (`propagator.mu`). That
 is the main contention point sub-project 2 removes; the numbers it has to
 beat are in [benchmarks.md](Benchmarks).
 
 ---
-<sub>This page mirrors [`docs/architecture.md`](https://github.com/rabbicse/distcache/blob/master/docs/architecture.md) in the repository.</sub>
+<sub>Generated from [`docs/architecture.md`](https://github.com/rabbicse/distcache/blob/master/docs/architecture.md) by `scripts/wiki.sh`. Edit the file in the repository; changes made on the wiki are overwritten.</sub>

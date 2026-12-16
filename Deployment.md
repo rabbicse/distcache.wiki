@@ -39,22 +39,87 @@ arguments win. `deploy/distcache.conf` documents each setting.
 
 | Setting | Default | Why you care |
 |---|---|---|
-| `bind`, `port` | `0.0.0.0`, `6379` | Where clients connect. |
-| `requirepass` | unset | The password. Without one, protected mode serves only clients on the same machine. |
+| `bind`, `port` | `0.0.0.0`, `7390` | Where clients connect. |
+| `requirepass`, `requirepass-file` | unset | The password, or the file that holds it (see [the security guide](Security)). Without one, protected mode serves only clients on the same machine, and a server that is reachable from other hosts with protected mode off generates one. |
 | `protected-mode` | `yes` | Leave it on unless the network itself is the access control (a container port, a private subnet). |
 | `dir` | `.` | Where `dump.dcs` and `appendonly.aof` live. Put it on a persistent disk. |
-| `appendonly`, `appendfsync` | `no`, `everysec` | Turn `appendonly` on to keep every acknowledged write. `everysec` can lose up to one second on a crash; `always` loses nothing and is slower. |
+| `appendonly`, `appendfsync` | `no`, `everysec` | Turn `appendonly` on to keep every acknowledged write. With `everysec` and `no`, every write a client was told succeeded survives a crash of the process alone (`kill -9`, OOM killer). One difference from Redis: another client can read a new value a few microseconds before its AOF bytes reach the kernel, and if the process dies in that window the value is lost even though someone saw it (Redis writes the AOF before any reply). A write that depends on a value it read is acknowledged only after both are written. On a power loss `everysec` can lose about the last second and `no` whatever the OS had not flushed. `always` loses nothing and is slower. Turning `appendonly` on over an existing `dump.dcs` keeps its data: the first start writes the AOF from it. |
 | `save` | `3600 1 300 100 60 10000` | Automatic snapshots. They are also what a server without the AOF restarts from. |
 | `maxmemory`, `maxmemory-policy` | `0`, `noeviction` | Cap the data set, for example `4gb`. Leave room for client buffers and Go's own overhead: about 60% of the machine or container limit is a safe start. |
 | `shards` | `256` | Number of keyspace shards. Fixed at startup; the default suits up to a few dozen cores. |
+| `threads` | `0` (automatic) | Threads that run requests (`GOMAXPROCS`). Automatic uses the CPUs the process may run on (its affinity mask, for example from `taskset`) capped by a container CPU limit. Set it when several servers share a host (see below). Fixed at startup; `io-threads` is accepted as an alias. |
+
+### Several servers on one host
+
+Each server sizes itself to the whole machine by default. Several of them on
+one host (cluster nodes, a primary with its replicas) then run more threads
+than there are CPUs, and they slow each other down through context switches
+and cache misses. Give each one its share: `threads` = CPUs ÷ servers,
+rounded up, for example `--threads 2` for six nodes on twelve cores. Or pin
+each one to its own CPUs with `taskset -c 0,1 distcache-server ...` (or
+`cpuset` in a container): automatic sizing then counts only those CPUs.
+`INFO server` shows the result in `gomaxprocs` (and the setting in
+`threads`).
 
 On `SIGTERM` or Ctrl-C the server stops taking commands, writes its data and
 exits. Give it time to finish: a large data set can take tens of seconds.
 
+### Compressed snapshots
+
+`rdbcompression yes` compresses snapshots with DEFLATE at its fastest level:
+the files `SAVE` and `BGSAVE` write, the preamble `BGREWRITEAOF` writes at the
+start of the AOF, and the full sync sent to a replica. It is `no` by default,
+unlike Redis. Set it in the config file, as `--rdbcompression yes`, or with
+`CONFIG SET` while the server runs. Commands appended to the AOF and `DUMP`
+payloads are never compressed.
+
+The trade-off is disk space and replication traffic against CPU and time.
+Measured on one machine (Apple M1, 8 cores, busy with other work, so treat the
+times as rough; best of 10 runs) with 100,000 keys holding 1 KB JSON values:
+
+| | `rdbcompression no` | `rdbcompression yes` |
+|---|---|---|
+| Snapshot file | 104 MB | 29 MB |
+| `SAVE` | 0.31 s | 1.07 s |
+| Load at startup | 0.23 s | 1.46 s |
+
+Your ratio depends on your data: values that are already compressed or random
+do not shrink, and still cost time. Run it yourself with
+`go test ./src/internal/server -run '^$' -bench BenchmarkSnapshot_`.
+
+Compression does not slow down ordinary commands directly: it runs without
+shard locks, and nothing on the command path changes. But a snapshot that takes
+longer makes `FLUSHALL`, `SWAPDB` and writing scripts, which wait for a
+running snapshot to finish, wait longer, and it competes with clients for CPU.
+A replica's full sync and a restart take longer too, unless the network or the
+disk is the slower part.
+
+Compatibility:
+
+- **A `redis.conf` that contains `rdbcompression yes`, as Redis's sample file
+  does, now turns compression on.** Earlier DistCache releases accepted the
+  line and ignored it. Set it to `no` if you do not want compression.
+- A server loads compressed and uncompressed files, whatever its own setting.
+- A master compresses a full sync only for a replica that says it can read it
+  (`REPLCONF capa dcsnap-compression`). An older DistCache replica does not, so
+  it is sent an uncompressed snapshot; upgrade order does not matter.
+- While a master builds a snapshot for such a replica, it sends a blank line
+  every second, so a large data set does not run into the replica's 60 s
+  timeout. This needs both ends upgraded: with an older replica or master, a
+  snapshot that takes more than 60 s to build still fails the sync.
+- Older DistCache releases refuse a compressed `dump.dcs` or AOF at startup
+  (`snapshot: unsupported version 2`). Before you downgrade, run
+  `CONFIG SET rdbcompression no`, then `SAVE`, and `BGREWRITEAOF` if the AOF is
+  on.
+
+An application with large values can also compress or protobuf-encode them
+itself before it sends them. That costs the server nothing, and it saves memory
+and network traffic as well as disk space.
+
 ## 3. Linux
 
 ```sh
-tar -xzf distcache-1.0.0-linux-amd64.tar.gz && cd distcache-1.0.0-linux-amd64
+tar -xzf distcache-2.1.0-linux-amd64.tar.gz && cd distcache-2.1.0-linux-amd64
 ./distcache-server distcache.conf            # foreground, Ctrl-C to stop
 ```
 
@@ -66,19 +131,26 @@ sudo install -m 0755 distcache-server /usr/local/bin/
 sudo install -d -o distcache -g distcache -m 0750 /var/lib/distcache
 sudo install -D -m 0640 -o root -g distcache distcache.conf /etc/distcache/distcache.conf
 sudo sed -i 's|^dir .*|dir /var/lib/distcache|' /etc/distcache/distcache.conf
+openssl rand -hex 32 | sudo install -m 0600 -o root -g root /dev/stdin /etc/distcache/password
 sudo install -m 0644 distcache.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now distcache
 journalctl -u distcache -f
 ```
 
-Set `requirepass` and `appendonly yes` in `/etc/distcache/distcache.conf`
-before you start it. The unit runs as an unprivileged user that can write
-only to `/var/lib/distcache`.
+Set `appendonly yes` in `/etc/distcache/distcache.conf` before you start it.
+The unit runs as an unprivileged user that can write only to
+`/var/lib/distcache`.
+
+The password lives in `/etc/distcache/password`. The unit's
+`LoadCredential=password:/etc/distcache/password` copies it into a private
+directory owned by the service user, and `DISTCACHE_PASSWORD_FILE=%d/password`
+points the server at it. The password is not on the command line or in the
+config file, and the unit sets `UMask=0077`.
 
 ## 4. macOS
 
 ```sh
-tar -xzf distcache-1.0.0-darwin-arm64.tar.gz && cd distcache-1.0.0-darwin-arm64
+tar -xzf distcache-2.1.0-darwin-arm64.tar.gz && cd distcache-2.1.0-darwin-arm64
 xattr -d com.apple.quarantine distcache-server distcache-cli distcache-bench 2>/dev/null   # downloaded binaries are not notarized
 ./distcache-server distcache.conf
 ```
@@ -88,7 +160,7 @@ xattr -d com.apple.quarantine distcache-server distcache-cli distcache-bench 2>/
 Unzip the archive, then in PowerShell:
 
 ```powershell
-cd distcache-1.0.0-windows-amd64
+cd distcache-2.1.0-windows-amd64
 .\distcache-server.exe distcache.conf --dir C:\distcache-data
 ```
 
@@ -102,9 +174,28 @@ Desktop or WSL 2 instead.
 
 ```sh
 make docker                                   # builds distcache:dev
-docker run -d --name distcache -p 127.0.0.1:6379:6379 -v distcache-data:/data \
-  distcache:dev --dir /data --appendonly yes --requirepass "$(openssl rand -base64 32)"
+docker run -d --name distcache -p 127.0.0.1:7390:7390 -v distcache-data:/data distcache:dev
+docker logs distcache                         # the generated password is here
 ```
+
+With no password configured, the server generates one at first start, prints
+it once to standard error (so it is in `docker logs`) and saves it in
+`/data/distcache.password`. It reuses the file on later starts. To choose the
+password yourself, mount it as a secret file with mode 0444. The image runs
+as uid 65532, so the file must be readable by others; keep it in a private
+directory. A 0400 file owned by your host user cannot be read in the
+container, and the server refuses to start.
+
+```sh
+openssl rand -hex 32 > pw && chmod 444 pw
+docker run -d --name distcache -p 127.0.0.1:7390:7390 -v distcache-data:/data \
+  -v "$PWD/pw:/run/secrets/distcache_password:ro" distcache:dev --dir /data --appendonly yes
+```
+
+The server reads `/run/secrets/distcache_password` with no flag. You can also
+point `DISTCACHE_PASSWORD_FILE` at another path. `DISTCACHE_PASSWORD` works
+but shows in `docker inspect`. To run with no password on purpose, set
+`DISTCACHE_ALLOW_NO_AUTH=yes`.
 
 The image is about 7 MB: the static binary on a distroless base, running as
 uid 65532 with `/data` as its only writable path. It has no shell and no
@@ -113,17 +204,17 @@ client; test it from the host or from another container.
 Arguments after the image name replace the default command, so pass `--dir
 /data` yourself, as above. With no arguments the container runs with
 `--protected-mode no`, because every client of a container arrives from a
-non-loopback address. That is fine while the port is published only on
-`127.0.0.1`. Set a password before you publish it more widely.
+non-loopback address. That is safe now: without a password the server
+generates one. Publish the port on `127.0.0.1` unless other hosts need it.
 
 The web console listens on loopback inside the container, so it is not
 reachable from the host by default. To use it, bind it to all container
 addresses, set a password and publish port 7380 on the host's loopback only:
 
 ```sh
-docker run -d --name distcache -p 127.0.0.1:6379:6379 -p 127.0.0.1:7380:7380 \
-  -v distcache-data:/data distcache:dev --dir /data --appendonly yes \
-  --web-bind 0.0.0.0 --requirepass "$PASSWORD"
+docker run -d --name distcache -p 127.0.0.1:7390:7390 -p 127.0.0.1:7380:7380 \
+  -v distcache-data:/data -v "$PWD/pw:/run/secrets/distcache_password:ro" \
+  distcache:dev --dir /data --appendonly yes --web-bind 0.0.0.0
 ```
 
 It then serves HTTPS with a generated certificate (the browser will warn). See
@@ -132,27 +223,31 @@ It then serves HTTPS with a generated certificate (the browser will warn). See
 For several CPU architectures in one image:
 
 ```sh
-make docker-multiarch IMAGE=registry.example.com/distcache:1.0.0 DOCKER_FLAGS=--push
+make docker-multiarch IMAGE=registry.example.com/distcache:2.1.0 DOCKER_FLAGS=--push
 ```
 
-Pushing a tag such as `v1.0.0` to GitHub runs `.github/workflows/release.yml`,
+Pushing a tag such as `v2.1.0` to GitHub runs `.github/workflows/release.yml`,
 which publishes `ghcr.io/rabbicse/distcache:<version>` for amd64 and arm64.
 
 ### Compose
 
 ```sh
-export DISTCACHE_PASSWORD="$(openssl rand -base64 32)"
-docker compose -f deploy/docker/docker-compose.yml up -d                      # one node on 127.0.0.1:6379
-docker compose -f deploy/docker/docker-compose.yml --profile replica up -d    # plus a read-only replica on :6380
+cd deploy/docker
+mkdir -p secrets && openssl rand -hex 32 > secrets/distcache_password && chmod 444 secrets/distcache_password
+docker compose up -d                      # one node on 127.0.0.1:7390
+docker compose --profile replica up -d    # plus a read-only replica on :6380
 ```
 
+The password file is a Compose secret named `distcache_password`, mounted at
+`/run/secrets/distcache_password`. The replica also sets
+`DISTCACHE_MASTERAUTH_FILE` to that path. No password is in a command line.
 Both services keep their data in named volumes, run with a read-only root
 filesystem and get two minutes to shut down cleanly.
 
 ## 7. Kubernetes
 
 `deploy/kubernetes/base` is one DistCache pod in a StatefulSet with a 10 Gi
-volume, a ClusterIP Service `distcache:6379`, and its configuration in a
+volume, a ClusterIP Service `distcache:7390`, and its configuration in a
 ConfigMap.
 
 ```sh
@@ -164,12 +259,16 @@ kubectl -n distcache rollout status statefulset/distcache
 ```
 
 The pod will not start until the `distcache-auth` Secret exists. That is on
-purpose: there is no way to deploy it without a password.
+purpose: there is no way to deploy it without a password. The Secret is
+mounted as a volume at `/run/secrets/distcache` (mode 0440, `fsGroup`
+65532), and the ConfigMap sets `requirepass-file
+/run/secrets/distcache/password`. Replicas also set `masterauth-file`. No
+password is in `args` or in an environment variable.
 
 Before you apply it, set three things:
 
 1. **The image.** `kustomization.yaml` points at
-   `ghcr.io/rabbicse/distcache:1.0.0`. Change `newName` and `newTag` to an
+   `ghcr.io/rabbicse/distcache:2.1.0`. Change `newName` and `newTag` to an
    image you have pushed.
 2. **Memory.** The container limit is 2 Gi, `GOMEMLIMIT` is 1800 MiB and
    `maxmemory` is 1 GB. Raise all three together and keep the same
@@ -181,7 +280,7 @@ Try it from inside the cluster:
 
 ```sh
 kubectl -n distcache run cli --rm -it --image=redis:8.4 -- \
-  redis-cli -h distcache -a "$(kubectl -n distcache get secret distcache-auth -o jsonpath='{.data.password}' | base64 -d)" ping
+  redis-cli -h distcache -p 7390 -a "$(kubectl -n distcache get secret distcache-auth -o jsonpath='{.data.password}' | base64 -d)" ping
 ```
 
 ### Primary and replicas
@@ -191,24 +290,104 @@ kubectl apply -k deploy/kubernetes/overlays/replication
 ```
 
 This adds a second StatefulSet with two read-only replicas and a Service
-`distcache-replica:6379` for reads. Writes still go to `distcache:6379`.
+`distcache-replica:7390` for reads. Writes still go to `distcache:7390`.
 
-Replication is asynchronous and DistCache has **no automatic failover**. If
+Replication is asynchronous and, outside cluster mode, DistCache has **no
+automatic failover**. If
 the primary pod dies, Kubernetes restarts it on the same volume and it
 reloads its own data; the replicas reconnect by themselves. Clients cannot
-write during that time. A replica is not promoted for you. If you need a
+write during that time. A replica is not promoted for you, but you can move
+the primary role on purpose with `FAILOVER` (see below). If you need a
 primary that survives the loss of a node without waiting for the restart,
-DistCache is not ready for that yet (cluster mode is planned).
+use [cluster mode](Cluster-Mode), where a replica takes over automatically.
+These manifests do not set up a cluster.
 
-Not in the manifests, and worth adding for your cluster: a NetworkPolicy
-that admits only your application's pods, a PodDisruptionBudget, and backups
-of the volume.
+`FAILOVER [TO host port [FORCE]] [TIMEOUT ms]` runs a planned switch: the
+primary pauses writes, waits until the replica has acknowledged everything,
+becomes a replica of it and tells it to take over (`PSYNC ... FAILOVER`).
+`FAILOVER ABORT` cancels it; `INFO replication` shows `master_failover_state`
+(`no-failover`, `waiting-for-sync`, `failover-in-progress`). Without
+`TIMEOUT` it waits until you abort. `FORCE` (needs `TO` and `TIMEOUT`) fails
+over after the timeout even if the replica is behind, which can lose the
+writes it has not received. Point clients at the new primary yourself.
+
+While a failover is in progress the old primary refuses `REPLICAOF`; use
+`FAILOVER ABORT` to leave it. One window exists, as in Redis: if the new
+primary takes over but its `+CONTINUE` reply is lost, the old primary's retry
+is refused ("PSYNC FAILOVER can't be sent to a master") and it aborts, going
+back to primary while the target is also a primary. If a failover ends with a
+lost connection at that moment, check `ROLE` on both nodes before sending
+traffic. Writes, eviction and active expiry are held while it waits; clients
+blocked on keys are disconnected with `-UNBLOCKED` when the old primary
+becomes a replica.
+
+Before it looks at the replica's offset, the primary waits for writes that
+were already running when the pause began (from clients, the console and
+embedded sessions, including blocking pops). That wait is bounded only by
+`TIMEOUT` and by `FAILOVER ABORT`, so a write that runs for a very long
+time delays the failover, or times it out, instead of being skipped.
+
+A blocking command that arrives during the pause and was held before it first
+looked for data counts its `BLOCK` timeout from the end of the pause, and
+`CLIENT UNBLOCK` cannot release it while it is held (it returns 0). Waiters
+that were woken and are held by the pause honour both.
+
+#### Faster apply on replicas with more CPUs
+
+A replica applies its master's stream in the master's exact order, one
+command at a time, like Redis. A replica with two or more CPUs that falls
+behind its master can apply in parallel:
+
+```sh
+redis-cli -h distcache-replica -p 7390 CONFIG SET replica-apply-workers 4
+```
+
+or `replica-apply-workers 4` in the replica's config file. The value is 1 to
+64 (default 1) and takes effect at the next batch. Writes to a single key (or
+to keys on one shard) then run on per-shard workers; everything else
+(`SELECT`, transactions, scripts, `FLUSHDB`, commands on keys of several
+shards) runs alone once the workers have finished. What this changes for
+readers of the replica:
+
+- Each key still changes in the master's order.
+- At the end of every batch (about 256 KiB of stream) the replica's data is
+  the master's at that offset, and offsets, `WAIT` and the replica's own
+  replicas and AOF only ever see whole batches.
+- Within a batch, a later write to one key may land before an earlier write
+  to another key. Anything on the replica that looks at several keys can see
+  that in-between state, not only plain reads:
+  - keyspace notifications from the replica, which can arrive in a different
+    order across keys than on the master;
+  - blocking reads on several keys (`BLPOP`, `XREAD` with several streams);
+  - multi-key reads (`MGET`, `SUNION`, ...) and `WATCH`/`MULTI` on the
+    replica;
+  - a `SAVE` or `BGSAVE` taken on the replica, which can capture a mid-batch
+    state across keys. (Snapshots store no replication offset, so a restarted
+    replica does a full sync from its master anyway.)
+
+  Keep 1 if anything depends on the order of writes across keys, for example
+  a flag key set after the data it guards.
+- If applying a command panics on a worker, the replica drops the link and
+  does a full resync, since some later commands may already have been
+  applied. If the node is promoted (`REPLICAOF NO ONE`) after such a panic
+  and before that full resync, it keeps the commands applied past its offset,
+  and its own replicas may diverge from it: let it resync first.
+
+The base includes a NetworkPolicy: only pods labelled
+`distcache-client: "true"` and the replica pods may reach port 7390. Label
+your application pods, and use a network plugin that enforces NetworkPolicy.
+Traffic is cleartext until TLS exists, so use a private network or a mesh.
+The pods do not mount a service-account token.
+
+Not in the manifests, and worth adding for your cluster: a
+PodDisruptionBudget and backups of the volume.
 
 ## 8. Checklist before production
 
-- [ ] `requirepass` is set to a long random value, and the port is reachable
-      only from the hosts that need it. DistCache has no TLS: use a private
-      network or a TLS-terminating proxy.
+- [ ] A password is set from a file or secret, not the command line, and the
+      port is reachable only from the hosts that need it. DistCache has no
+      TLS: use a private network or a TLS-terminating proxy. See
+      [the security guide](Security).
 - [ ] `appendonly yes`, on a persistent disk. Schedule `BGREWRITEAOF` (for
       example nightly): the log is not compacted automatically.
 - [ ] `maxmemory` is set, with a policy that fits: `noeviction` for a
@@ -218,8 +397,9 @@ of the volume.
       directory taken after `BGSAVE` is a consistent backup.
 - [ ] You have restarted the server on a copy of production data and checked
       that it comes back with the same `DBSIZE`.
-- [ ] You know what is not there: failover, cluster mode, ACL users and TLS.
+- [ ] You know what these manifests do not give you: automatic failover
+      (that needs [cluster mode](Cluster-Mode)) and TLS.
       [redis-compatibility.md](Redis-Compatibility) has the full list.
 
 ---
-<sub>This page mirrors [`docs/guides/03-deployment.md`](https://github.com/rabbicse/distcache/blob/master/docs/guides/03-deployment.md) in the repository.</sub>
+<sub>Generated from [`docs/guides/03-deployment.md`](https://github.com/rabbicse/distcache/blob/master/docs/guides/03-deployment.md) by `scripts/wiki.sh`. Edit the file in the repository; changes made on the wiki are overwritten.</sub>

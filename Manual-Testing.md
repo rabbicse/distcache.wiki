@@ -1,5 +1,7 @@
 # Guide 1 — Trying DistCache by hand
 
+New to DistCache? Start with the [getting-started guide](Quick-Start).
+
 This guide walks you through building DistCache, starting it, and checking each
 major feature yourself: data types, expiry, transactions, pub/sub, Lua,
 persistence, crash recovery, replication and load. Every step lists the reply
@@ -13,7 +15,7 @@ Prerequisites: Go 1.27.3 and macOS or Linux. A Redis client is optional (see ste
 git clone https://github.com/rabbicse/distcache && cd distcache
 make build                       # writes bin/distcache-server and bin/distcache-bench
 mkdir -p /tmp/dc1
-./bin/distcache-server --port 6379 --dir /tmp/dc1
+./bin/distcache-server --port 7390 --dir /tmp/dc1
 ```
 
 Leave this terminal running. Open a second terminal for the rest of the guide.
@@ -24,10 +26,10 @@ DistCache uses the Redis protocol (RESP), so any Redis client works. Pick one:
 
 | Option | Command |
 |---|---|
-| `redis-cli` from Homebrew | `brew install redis`, then run `redis-cli -p 6379` |
-| `redis-cli` from Docker (Linux) | `docker run --rm -it --network host redis:8.4 redis-cli -p 6379` |
-| `redis-cli` from Docker Desktop (macOS, Windows) | `docker run --rm -it redis:8.4 redis-cli -h host.docker.internal -p 6379 -a yourpassword`. Here the container is not a local client, so start the server with `--requirepass yourpassword`. |
-| No install at all | `nc 127.0.0.1 6379`, then type commands such as `PING` and press Enter |
+| `redis-cli` from Homebrew | `brew install redis`, then run `redis-cli -p 7390` |
+| `redis-cli` from Docker (Linux) | `docker run --rm -it --network host redis:8.4 redis-cli -p 7390` |
+| `redis-cli` from Docker Desktop (macOS, Windows) | `docker run --rm -it redis:8.4 redis-cli -h host.docker.internal -p 7390 -a yourpassword`. Here the container is not a local client, so start the server with `--requirepass yourpassword`. |
+| No install at all | `nc 127.0.0.1 7390`, then type commands such as `PING` and press Enter |
 
 The examples below are written for `redis-cli`. With `nc` you see raw RESP replies
 instead: `+OK` for a status, `$1` followed by `v` for a bulk string, and `:1` for an integer.
@@ -38,7 +40,7 @@ PONG
 > INFO server
 # Server
 redis_version:...
-distcache_version:1.0.0
+distcache_version:2.1.0
 ```
 
 ## 3. Data types
@@ -90,6 +92,50 @@ means the transaction was aborted because the watched key changed.
 | | `PUBLISH news hello` → `(integer) 1` |
 | prints `message news hello` | |
 
+### Client-side caching (two clients)
+
+`CLIENT TRACKING` works as in Redis 8.4. A RESP3 client gets an `invalidate`
+push when a key it read changes; a RESP2 client names another connection,
+subscribed to `__redis__:invalidate`, with `REDIRECT <id>`.
+
+| Client A (`distcache-cli -3`) | Client B |
+|---|---|
+| `CLIENT TRACKING ON` → `OK` | |
+| `GET user:1` | |
+| | `SET user:1 alice` → `OK` |
+| prints `invalidate` with `user:1` | |
+
+`BCAST` with `PREFIX p` sends every change to keys starting with `p` without
+a read first; `OPTIN`/`OPTOUT` with `CLIENT CACHING YES|NO` choose which reads
+are remembered; `NOLOOP` skips the client's own writes. `FLUSHALL` and
+`FLUSHDB` send a null ("everything"). `CLIENT TRACKINGINFO` shows the mode;
+INFO reports `tracking_clients` and `tracking_total_keys`/`_items`/`_prefixes`.
+The table holds at most `tracking-table-max-keys` keys (default 1000000, 0
+for no limit); past it, random keys are dropped and invalidated.
+
+Commands run in parallel in DistCache, but the order Redis gives is kept.
+While a tracking client runs a command, every push for it (invalidations,
+`BCAST` messages, flush nulls and Pub/Sub messages) waits until the replies
+it has buffered are sent. So an invalidation never arrives before a reply
+that carried the old value, and never inside a reply, however large. The
+invalidation of a client's own write comes right after that write's reply,
+or after the whole `EXEC` or script. Pushes waiting this way count toward
+`client-output-buffer-limit`.
+
+Some differences remain, none of which can leave a stale cache:
+
+- A `BCAST` message covers the keys of one command, not of one event-loop
+  pass, and holds the keys of all of a client's matching prefixes (Redis
+  sends one message per prefix).
+- A multi-key write such as `DEL a b` or `LMPOP` may also invalidate keys it
+  listed but did not change. Store commands such as `SUNIONSTORE`, `COPY` and
+  `SORT ... STORE` invalidate only their destination, as in Redis.
+- A blocking read such as `XREAD BLOCK` remembers its keys when it completes,
+  not on its first, blocked run.
+- When two new prefixes overlap and the first of them is not the first prefix
+  given, `CLIENT TRACKING` replies with the error only. Redis 8.4 also sends
+  `OK` and turns tracking on.
+
 ## 7. Lua scripting
 
 ```text
@@ -111,7 +157,7 @@ Stop the server with Ctrl-C and start it again with the same command. Then
 ## 9. Persistence: AOF and crash recovery
 
 ```sh
-./bin/distcache-server --port 6379 --dir /tmp/dc1 --appendonly yes --appendfsync always
+./bin/distcache-server --port 7390 --dir /tmp/dc1 --appendonly yes --appendfsync always
 ```
 
 ```text
@@ -131,18 +177,18 @@ mkdir -p /tmp/dc2
 ```
 
 ```text
-redis-cli -p 6380 REPLICAOF 127.0.0.1 6379   → OK
-redis-cli -p 6379 SET r 42                   → OK
+redis-cli -p 6380 REPLICAOF 127.0.0.1 7390   → OK
+redis-cli -p 7390 SET r 42                   → OK
 redis-cli -p 6380 GET r                      → "42"
 redis-cli -p 6380 SET r 1                    → (error) READONLY ...
-redis-cli -p 6379 INFO replication           → connected_slaves:1
+redis-cli -p 7390 INFO replication           → connected_slaves:1
 ```
 
 ## 11. Load test
 
 ```sh
-./bin/distcache-bench -p 6379 -n 200000 -c 50 -t set,get           # one request at a time
-./bin/distcache-bench -p 6379 -n 1000000 -c 50 -P 16 -t set,get    # pipelined
+./bin/distcache-bench -p 7390 -n 200000 -c 50 -t set,get           # one request at a time
+./bin/distcache-bench -p 7390 -n 1000000 -c 50 -P 16 -t set,get    # pipelined
 ```
 
 Each test prints requests per second and the p50/p95/p99 latency.
@@ -164,11 +210,10 @@ Replies are compared with a real Redis 8.4 in the test suite, so for the
 commands DistCache has, differences are few. The ones you are most likely to
 meet by hand:
 
-- Commands from Redis's bundled modules (`JSON.*`, `FT.*`, `TS.*`, `BF.*`,
-  vector sets) and a few new core ones (`MSETEX`, `DELEX`, `DIGEST`) reply
-  "unknown command".
-- `ACL SETUSER` and `CLIENT TRACKING ON` reply with an error: there is one
-  user, `default`, and no client-side caching.
+- Commands from Redis's bundled modules other than Bloom filters
+  (`JSON.*`, `FT.*`, `TS.*`, `CF.*`, vector sets) reply "unknown command".
+- `MIGRATE` works only between DistCache servers: a Redis target refuses
+  DistCache's `DUMP` payloads.
 - `DEBUG` is refused unless you start the server with
   `--enable-debug-command yes` (the same default as Redis).
 - `DUMP` payloads and the snapshot file are DistCache's own format.
@@ -176,4 +221,4 @@ meet by hand:
 The full list is in [redis-compatibility.md](Redis-Compatibility).
 
 ---
-<sub>This page mirrors [`docs/guides/01-manual-testing.md`](https://github.com/rabbicse/distcache/blob/master/docs/guides/01-manual-testing.md) in the repository.</sub>
+<sub>Generated from [`docs/guides/01-manual-testing.md`](https://github.com/rabbicse/distcache/blob/master/docs/guides/01-manual-testing.md) by `scripts/wiki.sh`. Edit the file in the repository; changes made on the wiki are overwritten.</sub>

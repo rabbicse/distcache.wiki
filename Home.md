@@ -1,354 +1,69 @@
-<p align="center"><img src="https://github.com/rabbicse/distcache/raw/master/docs/assets/logo.svg" alt="DistCache" width="320"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/rabbicse/distcache/master/docs/assets/logo.svg" alt="DistCache" width="320"></p>
+
+DistCache is a multi-threaded, Redis-compatible in-memory server written in
+Go. Redis runs every command on one main thread; DistCache splits the data
+into 256 shards with a lock each and runs commands on every CPU core at once.
+It answers Redis 8.4 commands with Redis 8.4 replies, so any Redis client
+works unchanged, and it does vector search for AI apps with Redis 8's vector
+sets. The server is one Go binary with no dependencies.
 
 <p align="center">
-  <b>A Redis-compatible in-memory server that uses every core.</b><br>
-  Written in Go with only the standard library. Speaks RESP2/RESP3, so any Redis client works unchanged.
-</p>
-
-<p align="center">
-  <a href="https://github.com/rabbicse/distcache/actions/workflows/ci.yml"><img src="https://github.com/rabbicse/distcache/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/Go-1.27-00ADD8?logo=go" alt="Go 1.27">
-  <img src="https://img.shields.io/badge/Redis-8.4%20compatible-DC382D?logo=redis&logoColor=white" alt="Redis 8.4 compatible">
-  <img src="https://img.shields.io/badge/dependencies-none-2ea44f" alt="No dependencies">
-  <a href="https://github.com/rabbicse/distcache/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0"></a>
-</p>
-
----
-
-<p align="center">
-  <a href="https://cdn.jsdelivr.net/gh/rabbicse/distcache@8205c3eafa4c75218e6e206ed2837e427c9826c7/docs/assets/video/distcache-explainer.mp4"><img src="https://github.com/rabbicse/distcache/raw/master/docs/assets/video/distcache-explainer-preview.gif" alt="Animated preview: how DistCache works. Redis clients connecting unchanged, 256 shards across cores, a hot key, one slow command, measured throughput, and the web console." width="720"></a>
+  <a href="https://youtu.be/jmfr4aAhiWw"><img src="https://raw.githubusercontent.com/rabbicse/distcache/master/docs/assets/video/distcache-tour-preview.gif" alt="Animated preview of the DistCache tour" width="720"></a>
   <br>
-  <sub><b><a href="https://cdn.jsdelivr.net/gh/rabbicse/distcache@8205c3eafa4c75218e6e206ed2837e427c9826c7/docs/assets/video/distcache-explainer.mp4">▶ Watch the full video with narration</a></b> (1:44, MP4, 4.4 MB): Redis compatibility, 256 shards across cores, hot keys, one slow command, measured throughput, persistence and the web console.</sub>
+  <sub><b><a href="https://youtu.be/jmfr4aAhiWw">Watch the 7.5-minute tour on YouTube</a></b> · <a href="https://youtu.be/IoF1t57-K7w">the full 12-minute tour</a></sub>
 </p>
 
-
-## Documentation
-
-| Start here | Use it | Under the hood |
-|---|---|---|
-| [Quick Start](Quick-Start) | [Web Console](Web-Console) | [Architecture](Architecture) |
-| [Why DistCache](Why-DistCache) | [distcache-cli](distcache-cli) | [Diagrams](Diagrams) |
-| [Features](Features) | [Deployment](Deployment) | [Benchmarks](Benchmarks) |
-| [Redis Compatibility](Redis-Compatibility) | [Client Examples](Client-Examples) | [Testing](Testing) |
-| [Command Reference](Command-Reference) | [Manual Testing](Manual-Testing) | |
-
-> **Not single-threaded.** Redis executes every command on one main thread
-> (its `io-threads` only parallelise network I/O). DistCache executes
-> commands on all cores at once: the keyspace is split into 256 shards, each
-> with its own lock, and commands on different shards run in parallel.
-
-Behaviour and replies follow Redis 8.4: 247 commands, Lua scripting,
-functions, transactions, pub/sub, streams, persistence and replication.
-
-## Why DistCache
-
-- **Drop-in.** `redis-cli`, go-redis, Jedis, redis-py and ioredis connect
-  as they would to Redis. Replies are checked against a real Redis 8.4 in
-  differential tests.
-- **Multi-threaded command execution.** A command locks only the shards its
-  keys live on, so commands on other keys run at the same time on other
-  cores, and reads run in parallel even on the same shard. Writes to one hot
-  key still take turns, and Lua scripts lock every shard.
-- **One slow command does not stall everyone.** While one client ran a
-  long `SINTERCARD` in a loop, Redis served about 1,000 `GET`s per second
-  to the others. DistCache kept serving about 186,000.
-- **No dependencies.** One static Go binary. The Lua 5.1 interpreter is
-  built in too.
-- **Durable and replicated.** Copy-on-write snapshots that do not block
-  writers, an append-only file, and master–replica replication with partial
-  resync.
-- **Secure defaults, like Redis.** Protected mode, protected configs and
-  `DEBUG` turned off unless you enable it.
-
-When Redis is still the better choice, and how to try DistCache in its
-place: [docs/why-distcache.md](Why-DistCache).
-
-<p align="center"><img src="https://github.com/rabbicse/distcache/raw/master/docs/diagrams/c4-context.svg" alt="DistCache in its environment: applications, operators, replicas and local disk" width="900"></p>
-
-## Quick start
-
-Requires Go 1.27.
-
-```sh
-make build
-./bin/distcache-server --port 6380 --dir /tmp/distcache
-```
-
-or, without building:
-
-```sh
-go run ./src/cmd/distcache-server --port 6380
-```
-
-Then use any Redis client:
-
-```sh
-redis-cli -p 6380 PING
-redis-cli -p 6380 SET name mehedi
-redis-cli -p 6380 GET name
-```
-
-With Docker (port 6379, data in `/data`, unprivileged user):
-
-```sh
-make docker
-docker run --rm -p 127.0.0.1:6379:6379 -v distcache-data:/data distcache:dev
-```
-
-Client examples in Go, Java, Python and Node are in [examples/](Client-Examples).
-
-The [Quick Start on the wiki](https://github.com/rabbicse/distcache/wiki/Quick-Start) goes step by step, with Compose, config files and
-settings for production. The [wiki](https://github.com/rabbicse/distcache/wiki) has all the documentation in one place.
-
-### distcache-cli
-
-`make build` also writes `bin/distcache-cli`, a client that takes the same
-options as `redis-cli` 8.4 and prints replies the same way. It needs nothing
-else installed, runs on Windows, and is in the container image as
-`/distcache-cli`:
-
-```sh
-./bin/distcache-cli -p 6380 SET name mehedi
-./bin/distcache-cli -p 6380                     # interactive, with help, hints and history
-docker exec -it <container> /distcache-cli      # inside the image
-```
-
-See [the distcache-cli guide](distcache-cli).
-
-## Web console
-
-The server also starts a web console, on port 7380 by default, separate
-from the Redis port. Open <http://localhost:7380> on the same machine.
-
-![DistCache web console demo](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/demo.gif)
-
-![Dashboard: operations per second, memory, clients, hit rate and per-shard activity](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/dashboard.png)
-
-![Keyspace: keys and memory by type, key prefixes and expiry](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/keyspace.png)
-
-![Sorted-set viewer: a bar for each member's score](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/zset.png)
-
-![Explore: ZINCRBY on a sorted set, shown before and after the run](https://github.com/rabbicse/distcache/raw/master/docs/assets/screenshots/explore.png)
-
-The [web console guide](Web-Console) has these and the
-other pages (stream, geo map, operation explorer, command console,
-pub/sub).
-
-Keys can be edited from the key pages: each change shows its exact commands and runs only after you confirm.
-
-- Without `requirepass`, the console answers only browsers on the same
-  machine. With a password, everyone logs in with it.
-- `--web-port 0` turns it off; `--web-port` and `--web-bind` move it.
-- Pages: a live dashboard, a key browser with a chart for each type
-  (sorted-set scores, stream timeline, geo map, hash value sizes), a
-  keyspace overview (types, memory, prefixes, expiry), an operation
-  explorer that shows what a command does to a small sample key before and
-  after it runs, a command console with sample data, and live pub/sub with a message-rate chart.
-- Access rules, HTTPS and reverse-proxy setup are in [the web console guide](Web-Console).
-
-## Performance
-
-Measured on 2026-12-03 on a 4-core, 8-thread Intel Core i7-4790 running
-Ubuntu, against Redis 8.4.8 in its default configuration. The server and the
-load tool were pinned to separate cores. Thousands of operations per second,
-median of three runs:
-
-| Load | Command | DistCache | Redis 8.4.8 | DistCache ÷ Redis |
-|---|---|---:|---:|---:|
-| 50 clients | `GET` | 270 | 199 | **1.36** |
-| 50 clients | `SET` | 247 | 189 | **1.31** |
-| 50 clients, pipeline 16 | `GET` | 1,584 | 1,140 | **1.39** |
-| 50 clients, pipeline 16 | `SET` | 1,210 | 964 | **1.26** |
-| 500 clients, pipeline 16 | `GET` | 1,532 | 1,060 | **1.45** |
-| 500 clients, pipeline 16 | `SET` | 1,211 | 882 | **1.37** |
-| Many keys, pipeline 16 | `HSET` | 1,002 | 869 | **1.15** |
-| Many keys, pipeline 16 | `SADD` | 950 | 765 | **1.24** |
-| Many keys, pipeline 16 | `ZADD` | 769 | 584 | **1.32** |
-| One key, pipeline 16 | `SADD` | 838 | 866 | 0.97 |
-| One key, pipeline 16 | `ZADD` | 419 | 284 | **1.48** |
-| One key, no pipelining | `ZADD` | 236 | 135 | **1.75** |
-
-DistCache is ahead of Redis on every row except `SADD` when all 50 clients
-write the same set, where the two are level. Redis with `--io-threads` was
-faster than DistCache in earlier runs and has not been re-measured since.
-
-One slow command, measured on 2026-11-23 in Docker on an Apple M1: 50
-clients ran `SET`/`GET` while one more ran `SINTERCARD` over two sets of
-500,000 members back to back.
-
-| Server | `GET` ops/s | `GET` median latency |
-|---|---:|---:|
-| DistCache | 185,772 | 0.23 ms |
-| Redis 8.4.8 | 978 | 51 ms |
-
-[docs/benchmarks.md](Benchmarks) has every run, the method, and the
-changes that were tried and dropped. To measure on your own machine:
-
-```sh
-make bench                                          # DistCache vs redis-server on PATH
-scripts/bench-compare.sh old=master new=HEAD redis  # builds side by side, in Docker
-scripts/bench-slow-command.sh                       # one slow command vs everyone else
-```
-
-## How it works
-
-<p align="center"><img src="https://github.com/rabbicse/distcache/raw/master/docs/diagrams/c4-component.svg" alt="Components inside the DistCache server" width="900"></p>
-
-Each connection has its own goroutine. A command is parsed, checked as Redis
-would check it (arity, auth, MULTI queueing, OOM, read-only replica), then
-takes read or write locks on the shards of its keys, in ascending order so
-two commands cannot deadlock. `MULTI`/`EXEC` and Lua scripts hold their
-locks until they finish, so they stay atomic.
-
-<p align="center"><img src="https://github.com/rabbicse/distcache/raw/master/docs/diagrams/request-path.svg" alt="Sequence of one command from socket to reply" width="900"></p>
-
-Every write produces an effect that goes into one ordered stream. That
-stream feeds the append-only file, the replication backlog and the
-replicas, so all three see writes in the same order.
-
-<p align="center"><img src="https://github.com/rabbicse/distcache/raw/master/docs/diagrams/write-path.svg" alt="Where a write goes: keyspace, AOF, backlog, replicas" width="900"></p>
-
-`BGSAVE` cuts a point-in-time snapshot while writers continue: a writer
-copies a key's old value before changing it, and the background save reads
-that copy.
-
-<p align="center"><img src="https://github.com/rabbicse/distcache/raw/master/docs/diagrams/bgsave.svg" alt="Copy-on-write BGSAVE" width="820"></p>
-
-More diagrams (C4 containers, replication, key lifecycle, core types,
-repository layout) are in [docs/diagrams](Diagrams), and the
-full design is in [docs/architecture.md](Architecture).
-
-## Features
-
-| Area | Status |
-|---|---|
-| Strings, lists, hashes (with field TTL), sets, sorted sets, streams, bitmaps, HyperLogLog, geo | Implemented (247 commands) |
-| RESP2 and RESP3, pipelining, pub/sub, sharded pub/sub, MULTI/EXEC/WATCH, blocking commands | Implemented |
-| Lua scripting (EVAL, EVALSHA, SCRIPT) and FUNCTIONs on a built-in Lua 5.1 interpreter | Implemented |
-| TTL, eviction (LRU, LFU, random, TTL), keyspace notifications | Implemented |
-| Persistence: snapshots (SAVE/BGSAVE) and AOF | Implemented, own format (not RDB) |
-| Replication with partial resync, WAIT, WAITAOF | Implemented |
-| Protected mode, protected configs, `enable-debug-command`, limits before `AUTH` | Implemented, with Redis's defaults |
-| ACL | Partial: one `default` user backed by `requirepass` |
-| LATENCY, MODULE | Partial: fixed replies |
-| Release archives (Linux, macOS, Windows), container image, Compose, Kubernetes, systemd | Implemented; Windows is a preview |
-| Web console (dashboard, key browser, keyspace, command console, pub/sub) | Implemented, on port 7380 by default |
-| Automatic AOF rewrite, `min-replicas-to-write` | Planned |
-| Redis 8 module types (vector sets, JSON, Query Engine, time series, probabilistic) | Planned; HGETDEL/HGETEX/HSETEX exist |
-| Cluster mode, FAILOVER, TLS, Prometheus metrics | Planned |
-
-Details: [docs/features.md](Features) · all commands:
-[docs/commands.md](Command-Reference).
-
-## Compatibility
-
-DistCache implements 247 of Redis 8.4's 259 core commands and none of the
-154 module commands. Replies are compared with a real Redis 8.4 in
-differential tests; intentional differences are listed in
-[src/internal/testutil/differential.go](https://github.com/rabbicse/distcache/blob/master/src/internal/testutil/differential.go).
-The snapshot format (DCSNAP) is not RDB, so RDB files and `DUMP` payloads
-do not move between DistCache and Redis, and DistCache replicates only with
-DistCache. See [docs/redis-compatibility.md](Redis-Compatibility).
-
-## Configuration and security
-
-Configuration uses redis.conf syntax and redis-server-style flags:
-
-```sh
-./bin/distcache-server /path/to/distcache.conf --maxmemory 2gb --appendonly yes
-```
-
-[deploy/distcache.conf](https://github.com/rabbicse/distcache/blob/master/deploy/distcache.conf) is a commented sample.
-Defaults: port 6379, snapshot `dump.dcs`, AOF `appendonly.aof`, 256 shards
-(`--shards`, a power of two). `CONFIG GET`, `CONFIG SET` and
-`CONFIG REWRITE` work while the server runs. redis.conf directives that
-DistCache does not support are accepted and ignored.
-
-As in Redis:
-
-- With `protected-mode yes` and no `requirepass`, only loopback and Unix
-  socket clients are accepted. The Docker image passes
-  `--protected-mode no` because the published port is the access control
-  there; set `--requirepass` for anything beyond local use.
-- `dir`, `dbfilename` and `appendfilename` cannot be changed with
-  `CONFIG SET` unless the server was started with
-  `enable-protected-configs yes` (or `local`).
-- `DEBUG` is refused unless the server was started with
-  `enable-debug-command yes` (or `local`).
-
-## Deployment
-
-Release archives for Linux, macOS and Windows come from `make dist`.
-Docker, Compose, Kubernetes (kustomize) and systemd files are in
-[deploy/](https://github.com/rabbicse/distcache/tree/master/deploy); [the deployment guide](Deployment)
-walks through each.
-
-<p align="center"><img src="https://github.com/rabbicse/distcache/raw/master/docs/diagrams/deployment.svg" alt="DistCache on Kubernetes with replicas" width="900"></p>
-
-## Testing
-
-| Suite | Command | What it covers |
-|---|---|---|
-| Unit | `make test-unit` | Packages on their own: protocol, storage, data structures, Lua, config |
-| Integration | `make test-integration` | An in-process server over TCP, command family by command family, compared with real Redis |
-| Functional | `make test-functional` | User scenarios: caching, sessions, queues, leaderboards, rate limits, locks, restarts, replicas |
-| End-to-end | `make test-e2e` | The real binary through go-redis: persistence, replication, crash recovery, signals |
-| Load | `make test-load` | Sustained concurrent load, checking that no write is lost and latency stays bounded |
-
-`make test` runs unit, integration and functional tests with `-race`;
-`make test-all` adds end-to-end. Differential tests start `redis-server` if
-it is on `PATH` (set `DISTCACHE_SKIP_REDIS=1` to skip them). See
-[docs/testing.md](Testing).
-
-## Project layout
-
-```
-src/cmd/          distcache-server, distcache-cli, distcache-bench, gencommands (writes docs/commands.md), democapture (records the console demo)
-src/internal/     server, storage, ds, resp, lua, config, logger, web, cli, term, testutil
-src/test/         functional/, e2e/ (own Go module), load/ (build tag "load")
-examples/         client examples: Go, Java, Python, Node
-deploy/           distcache.conf, docker/, kubernetes/, systemd/
-scripts/          release, benchmarks, diagrams
-bench/results/    raw benchmark output
-docs/             architecture, diagrams, features, commands, compatibility, benchmarks, testing, guides
-```
-
-## Documentation
-
-| Read this | For |
-|---|---|
-| [docs/why-distcache.md](Why-DistCache) | When to choose DistCache over Redis, and when not to |
-| [docs/architecture.md](Architecture) | How it works, end to end |
-| [docs/diagrams](Diagrams) | C4, sequence, data-flow and state diagrams |
-| [docs/features.md](Features) | Everything the server does, with its status |
-| [docs/commands.md](Command-Reference) | All 247 commands |
-| [docs/redis-compatibility.md](Redis-Compatibility) | What differs from Redis 8.4 and what is missing |
-| [docs/benchmarks.md](Benchmarks) | Measured performance against Redis 8.4 |
-| [docs/testing.md](Testing) | The five test suites and how to run them |
-| [docs/guides/02-web-console.md](Web-Console) | The web console: access rules, TLS, reverse proxy, page tour, including the operation explorer |
-| [docs/guides/03-deployment.md](Deployment) | Installing on Linux, macOS, Windows, Docker and Kubernetes |
-| [docs/guides/04-cli.md](distcache-cli) | The `distcache-cli` command-line client |
-| [docs/guides/01-manual-testing.md](Manual-Testing) | Trying each feature by hand |
-| [docs/code-review-2026-11-23.md](https://github.com/rabbicse/distcache/blob/master/docs/code-review-2026-11-23.md) | The latest full code review and its open items |
-
-## Roadmap
-
-Seven sub-projects, described in [the roadmap spec](https://github.com/rabbicse/distcache/blob/master/docs/superpowers/specs/2026-11-04-distcache-roadmap-and-test-harness-design.md):
-
-1. Test harness, baseline and README (done)
-2. Single-node throughput (first round done; next: the AOF's global mutex and allocations in the protocol reader)
-3. Redis Cluster-compatible cluster mode
-4. Hardening: protected mode, protected configs and the DEBUG gate are done; ACL users, automatic AOF rewrite, TLS and FAILOVER are planned
-5. Client examples (written) and a WebSocket gateway for browsers
-6. Numbered technical guides (1 to 4 written: manual testing, web console, deployment, CLI)
-7. Built-in web console (htmx, embedded in the server binary): dashboard, key browser, keyspace, command console and pub/sub done; console guide and demo recording done; later projects (operation explorer, editing, public demo mode) next
-
-## Credits
-
-- [Redis](https://github.com/redis/redis): the reference for behaviour and protocol.
-- https://www.youtube.com/watch?v=sRXIRikME14&t=178s: inspiration and background.
-- Diagrams generated with [archify](https://github.com/tt-a1i/archify).
-
-## License
-
-Apache License 2.0, see [LICENSE](https://github.com/rabbicse/distcache/blob/master/LICENSE) and [NOTICE](https://github.com/rabbicse/distcache/blob/master/NOTICE).
+## Where to start
+
+- **New to DistCache:** [Getting started](Quick-Start) takes you from nothing
+  to a running server and a first client in your language.
+- **Deciding between DistCache and Redis:** [Why DistCache](Why-DistCache) and
+  [Benchmarks](Benchmarks).
+- **Running it for others:** [Configuration](Configuration),
+  [Deployment](Deployment) and [Security](Security).
+- **Changing the code:** [Architecture](Architecture) and [Testing](Testing).
+
+## Pages
+
+### For users
+
+- [Getting started](Quick-Start): From nothing to a running server, a first client and the web console
+- [Why DistCache](Why-DistCache): When to choose DistCache over Redis, and when not to
+- [Features](Features): Everything the server does, with its status
+- [Client examples](Client-Examples): Runnable client, framework, gateway and protobuf projects
+- [Manual testing](Manual-Testing): Trying each feature by hand: transactions, Lua, persistence, replication
+- [Web console](Web-Console): The built-in console: access rules, HTTPS, reverse proxies, every page
+- [distcache-cli](distcache-cli): The redis-cli compatible command-line client
+- [HTTP gateway](HTTP-Gateway): A JSON API over HTTPS for browsers and mobile apps
+- [Protobuf port](Protobuf): A second port that speaks protobuf instead of RESP
+- [Command reference](Command-Reference): All commands, generated from the command table
+- [Redis compatibility](Redis-Compatibility): What is the same as Redis 8.4, what differs, what is missing
+- [Lua debugger](Lua-Debugger): SCRIPT DEBUG and the redis-cli --ldb protocol
+- Getting started per language: [Go](Getting-Started-Go) · [Python](Getting-Started-Python) · [Node.js](Getting-Started-Node) · [Java](Getting-Started-Java) · [Kotlin](Getting-Started-Kotlin) · [C#](Getting-Started-CSharp) · [PHP](Getting-Started-PHP) · [Ruby](Getting-Started-Ruby) · [Rust](Getting-Started-Rust)
+- Getting started per framework: [Spring Boot](Getting-Started-Spring-Boot) · [ASP.NET Core](Getting-Started-ASPNET-Core) · [Laravel](Getting-Started-Laravel) · [Rails](Getting-Started-Rails) · [Fullstack demo](Getting-Started-Fullstack)
+
+### For operators
+
+- [Release notes](Release-Notes): What changed in each release, and what to do on upgrade
+- [Configuration](Configuration): Config files, defaults and security defaults
+- [Deployment](Deployment): Linux, macOS, Windows, Docker, Kubernetes, systemd, and a production checklist
+- [Security](Security): Passwords, ACL users, output limits, AUTH pacing, hardening checklist
+- [Threat model](Threat-Model): Who the server defends against, and the audit findings
+- [Cluster mode](Cluster-Mode): Redis Cluster compatible sharding with replicas and failover
+- [Value compression](Compression): Storing large values compressed, and compressed snapshots
+- [Running the benchmarks](Running-Benchmarks): Measuring DistCache against Redis on your own machine
+- [Benchmarks](Benchmarks): Every measured run against Redis 8.4, with its method
+
+### For contributors
+
+- [Architecture](Architecture): How it works, from the socket to the disk and the replicas
+- [Diagrams](Diagrams): C4, sequence, data-flow and state diagrams
+- [Project layout](Project-Layout): Where the code lives, generated files, contributing, credits
+- [Testing](Testing): The test suites and how to run them
+- [Roadmap](Roadmap): The seven sub-projects and what is planned
+- [Vector sets](Vector-Sets): How the vector set commands are implemented
+- [Module data types](Module-Types): How Redis 8 module types are built into the server
+- [Module family notes](Module-Families): Notes for implementing the remaining module families
+- [Code review 2026-11-23](Code-Review-2026-11-23): The latest full code review and its open items
+
+The source, issues and releases are at [github.com/rabbicse/distcache](https://github.com/rabbicse/distcache).
